@@ -17,12 +17,9 @@ training:
   batch_size:
     - 4
     - 8
-    - 16
-    - 32
-    - 64
   early_stopping_patience: 20
-  optimization_metric: "f1_class1" # "f1_class1" - "loss"
-  num_workers_dl: 8
+  optimization_metric: "f1_class1"
+  num_workers_dl: 2
   output_dir: "opt_by_f1_div_10k_optimized/timeseries"
   device: "cuda"
   tile_size: 224
@@ -31,8 +28,8 @@ training:
   fusion_mode: middle
   fusion_technique: concat
 
-  mode: "segmentation" # "segmentation"
-  temporal_mode: "timeseries" # "single" - "timeseries"
+  mode: "segmentation"
+  temporal_mode: "timeseries"
 
   sfreeze_encoder_after: 200
   freeze_encoder: false
@@ -42,4 +39,10 @@ models:
     name: "BIFOLD-BigEarthNetv2-0/resnet50-s2-v0.2.0"
     sfreeze_encoder_after: 10
     encoder_type: "resnet"
+    tile_size: 224
+
+  prithvi:
+    name: "ibm-nasa-geospatial/Prithvi-EO-1.0-100M"
+    sfreeze_encoder_after: 10
+    encoder_type: "prithvi"
     tile_size: 224

@@ -17,7 +17,7 @@ from collections import defaultdict
 from more_itertools import chunked
 from PIL import Image
 
-from src.Model.models import ResNetUNet, MultiLoraResNetUNet, TimeseriesMultiLoraResNetUNet
+from src.Model.models import ResNetUNet, MultiLoraResNetUNet, TimeseriesMultiLoraResNetUNet, PrithviSegmentationModel
 
 import pandas as pd
 

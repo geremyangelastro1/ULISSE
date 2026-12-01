@@ -13,6 +13,12 @@ import torch.nn as nn
 from peft import get_peft_model, TaskType, LoraConfig, HRAConfig, BoneConfig, AdaLoraConfig, VeraConfig, LoftQConfig
 
 
+import json
+import os
+import torch
+import torch.nn as nn
+from terratorch.models import EncoderDecoderFactory
+
 class ResNetUNet(nn.Module):
     def __init__(self, encoder, peft=None, peft_attr={}, data_tile_size=(224, 224), model_input_size=(224, 224),
                  num_classes=1):
@@ -508,3 +514,128 @@ class MultiLoraResNetUNet(nn.Module):
             fusion_technique=fusion_technique,
             random_init=random_init
         )
+
+class PrithviSegmentationModel(nn.Module):
+    PRITHVI_MEAN = [775.229, 1080.992, 1228.585, 2497.202, 2204.213, 1610.832]
+    PRITHVI_STD = [1281.526, 1270.029, 1399.480, 1368.344, 1291.676, 1154.505]
+
+    def __init__(
+        self,
+        num_frames: int = 2,
+        num_classes: int = 1,
+        pretrained: bool = True,
+        freeze_encoder: bool = False,
+        div_10k_input: bool = True,
+    ):
+        super().__init__()
+        self.num_frames = num_frames
+        self.num_classes = num_classes
+        self.freeze_encoder = freeze_encoder
+        self.div_10k_input = div_10k_input
+
+        factory = EncoderDecoderFactory()
+        self.model = factory.build_model(
+            task="segmentation",
+            backbone="prithvi_eo_v1_100",
+            backbone_pretrained=pretrained,
+            backbone_num_frames=num_frames,
+            backbone_bands=["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"],
+            decoder="UperNetDecoder",
+            decoder_channels=256,
+            num_classes=num_classes,
+            necks=[
+                {"name": "SelectIndices", "indices": [2, 5, 8, 11]},
+                {"name": "ReshapeTokensToImage", "effective_time_dim": num_frames},
+                {"name": "LearnedInterpolateToPyramidal"},
+            ],
+        )
+
+        if freeze_encoder:
+            for param in self.model.encoder.parameters():
+                param.requires_grad = False
+
+        mean = torch.tensor(self.PRITHVI_MEAN).view(1, 6, 1, 1, 1)
+        std = torch.tensor(self.PRITHVI_STD).view(1, 6, 1, 1, 1)
+        self.register_buffer("mean", mean)
+        self.register_buffer("std", std)
+
+    def _select_6_bands(self, x: torch.Tensor) -> torch.Tensor:
+        c = x.shape[1]
+        if c == 6:
+            return x
+        elif c == 10:
+            return x[:, [0, 1, 2, 7, 8, 9]]
+        elif c == 12:
+            return x[:, [1, 2, 3, 8, 10, 11]]
+        else:
+            raise ValueError(f"Numero di bande non supportato per Prithvi: {c}")
+
+    def _format_temporal_tensor(self, x, additional_x=None) -> torch.Tensor:
+        if additional_x is not None:
+            frames = [self._select_6_bands(x)]
+            if isinstance(additional_x, (list, tuple)):
+                frames.extend(self._select_6_bands(t) for t in additional_x)
+            elif additional_x.ndim == 5:
+                if additional_x.shape[1] in (6, 10, 12):
+                    for t_idx in range(additional_x.shape[2]):
+                        frames.append(self._select_6_bands(additional_x[:, :, t_idx]))
+                else:
+                    for t_idx in range(additional_x.shape[1]):
+                        frames.append(self._select_6_bands(additional_x[:, t_idx]))
+            elif additional_x.ndim == 4:
+                b, tc, h, w = additional_x.shape
+                n_add = self.num_frames - 1
+                c_per_frame = tc // n_add
+                reshaped = additional_x.view(b, n_add, c_per_frame, h, w)
+                for t_idx in range(n_add):
+                    frames.append(self._select_6_bands(reshaped[:, t_idx]))
+            return torch.stack(frames, dim=2)
+
+        if isinstance(x, (list, tuple)):
+            frames = [self._select_6_bands(t) for t in x]
+            return torch.stack(frames, dim=2)
+        elif x.ndim == 5:
+            if x.shape[1] == self.num_frames and x.shape[2] in (6, 10, 12):
+                x = x.permute(0, 2, 1, 3, 4)
+            return self._select_6_bands(x)
+        elif x.ndim == 4:
+            b, tc, h, w = x.shape
+            c_per_frame = tc // self.num_frames
+            x = x.view(b, self.num_frames, c_per_frame, h, w).permute(0, 2, 1, 3, 4)
+            return self._select_6_bands(x)
+        return x
+
+    def forward(self, x, additional_x=None):
+        x = self._format_temporal_tensor(x, additional_x)
+        if self.div_10k_input:
+            x = x * 10000.0
+        x = (x - self.mean) / self.std
+        return self.model(x).output
+
+    def save_pretrained(self, save_directory: str):
+        os.makedirs(save_directory, exist_ok=True)
+        config = {
+            "num_frames": self.num_frames,
+            "num_classes": self.num_classes,
+            "freeze_encoder": self.freeze_encoder,
+            "div_10k_input": self.div_10k_input,
+        }
+        with open(os.path.join(save_directory, "config.json"), "w") as f:
+            json.dump(config, f)
+        torch.save(self.state_dict(), os.path.join(save_directory, "pytorch_model.bin"))
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs):
+        config_path = os.path.join(pretrained_model_name_or_path, "config.json")
+        config = {}
+        if os.path.exists(config_path):
+            with open(config_path, "r") as f:
+                config = json.load(f)
+        config.update(kwargs)
+        config["pretrained"] = False
+        model = cls(**config)
+        weights_path = os.path.join(pretrained_model_name_or_path, "pytorch_model.bin")
+        if os.path.exists(weights_path):
+            state_dict = torch.load(weights_path, map_location="cpu")
+            model.load_state_dict(state_dict)
+        return model
