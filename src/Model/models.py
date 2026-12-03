@@ -152,6 +152,17 @@ class ResNetUNet(nn.Module):
     @classmethod
     def from_pretrained(cls, model_name, peft=None, peft_attr={}, model_input_size=(224, 224),
                         data_tile_size=(224, 224), num_classes=1):
+        if "prithvi" in model_name.lower():
+            return PrithviUNet(
+                num_frames=1,
+                num_classes=num_classes,
+                pretrained=True,
+                peft=peft,
+                peft_attr=peft_attr,
+                data_tile_size=data_tile_size,
+                model_input_size=model_input_size,
+            )
+        
         # uncomment for local
         '''local_path = os.path.abspath(os.path.join('data/models', model_name))
 
@@ -173,7 +184,6 @@ class ResNetUNet(nn.Module):
             print(f"Input size {data_tile_size} will be sampled to (224, 224)")
         return cls(encoder, peft=peft, peft_attr=peft_attr, data_tile_size=data_tile_size,
                    model_input_size=model_input_size, num_classes=num_classes)
-
 
 class MultiLoraResNetUNet(nn.Module):
     def __init__(self, base_encoder, num_additional_images=1,
@@ -486,6 +496,16 @@ class MultiLoraResNetUNet(nn.Module):
     def from_pretrained(cls, model_name, model_input_size=(224, 224), data_tile_size=(224, 224), num_classes=1,
                         peft=None, peft_attr={}, disable_peft_indexes=None, num_additional_images=1, fusion_mode=None, fusion_technique=None,
                         random_init=False):
+        if "prithvi" in model_name.lower():
+            return PrithviUNet(
+                num_frames=num_additional_images + 1,
+                num_classes=num_classes,
+                pretrained=True,
+                peft=peft,
+                peft_attr=peft_attr,
+                data_tile_size=data_tile_size,
+                model_input_size=model_input_size,
+            )
         model = BigEarthNetv2_0_ImageClassifier.from_pretrained(model_name)
         # uncomment for local
         '''local_path = os.path.abspath(os.path.join('data/models', model_name))
@@ -515,7 +535,10 @@ class MultiLoraResNetUNet(nn.Module):
             random_init=random_init
         )
 
-class PrithviSegmentationModel(nn.Module):
+from terratorch.registry import BACKBONE_REGISTRY
+from terratorch.models.necks import SelectIndices, ReshapeTokensToImage, LearnedInterpolateToPyramidal
+
+class PrithviUNet(nn.Module):
     PRITHVI_MEAN = [775.229, 1080.992, 1228.585, 2497.202, 2204.213, 1610.832]
     PRITHVI_STD = [1281.526, 1270.029, 1399.480, 1368.344, 1291.676, 1154.505]
 
@@ -525,41 +548,71 @@ class PrithviSegmentationModel(nn.Module):
         num_classes: int = 1,
         pretrained: bool = True,
         freeze_encoder: bool = False,
-        div_10k_input: bool = True,
+        peft=None,
+        peft_attr={},
+        data_tile_size=(224, 224),
+        model_input_size=(224, 224),
     ):
         super().__init__()
         self.num_frames = num_frames
-        self.num_classes = num_classes
-        self.freeze_encoder = freeze_encoder
-        self.div_10k_input = div_10k_input
+        self.data_tile_size = data_tile_size
+        self.model_input_size = model_input_size
+        self.needs_sampling = data_tile_size != model_input_size
 
-        factory = EncoderDecoderFactory()
-        self.model = factory.build_model(
-            task="segmentation",
-            backbone="prithvi_eo_v1_100",
-            backbone_pretrained=pretrained,
-            backbone_num_frames=num_frames,
-            backbone_bands=["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"],
-            decoder="UperNetDecoder",
-            decoder_channels=256,
-            num_classes=num_classes,
-            necks=[
-                {"name": "SelectIndices", "indices": [2, 5, 8, 11]},
-                {"name": "ReshapeTokensToImage", "effective_time_dim": num_frames},
-                {"name": "LearnedInterpolateToPyramidal"},
-            ],
+        #Estrazione Vit
+        self.encoder = BACKBONE_REGISTRY.build(
+            "prithvi_eo_v1_100",
+            pretrained=pretrained,
+            num_frames=num_frames,
+            bands=["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"],
         )
 
         if freeze_encoder:
-            for param in self.model.encoder.parameters():
+            for param in self.encoder.parameters():
                 param.requires_grad = False
 
-        mean = torch.tensor(self.PRITHVI_MEAN).view(1, 6, 1, 1, 1)
-        std = torch.tensor(self.PRITHVI_STD).view(1, 6, 1, 1, 1)
-        self.register_buffer("mean", mean)
-        self.register_buffer("std", std)
+        if peft:
+            rank = peft_attr.get("lora_rank", 8)
+            peft_config = LoraConfig(
+                r=rank,
+                use_dora=(peft in [PeftMode.DORA.value, PeftMode.QDORA.value]),
+                target_modules=["qkv", "proj"],
+            )
+            self.encoder = get_peft_model(self.encoder, peft_config)
+            print(f"PEFT ({peft}, rank={rank}) applicato all'encoder Prithvi")
+
+        #Adattamento dei token estratti da Prithvi per l'input al decoder UNet
+        embed_dim = self.encoder.out_channels
+        self.select_indices = SelectIndices(channel_list=embed_dim, indices=[2, 5, 8, 11])
+        self.reshape_tokens = ReshapeTokensToImage(
+            channel_list=self.select_indices.out_channels,
+            effective_time_dim=num_frames,
+        )
+        self.to_pyramidal = LearnedInterpolateToPyramidal(
+            channel_list=self.reshape_tokens.out_channels
+        )
+
+        #Decoder UNet
+        c0, c1, c2, c3 = self.to_pyramidal.out_channels
+
+        self.decoder4 = DecoderBlock(c3, c2)          # 7x7 -> 14x14
+        self.decoder3 = DecoderBlock(c2 * 2, c1)      # 14x14 -> 28x28
+        self.decoder2 = DecoderBlock(c1 * 2, c0)      # 28x28 -> 56x56
+        self.decoder1 = DecoderBlock(c0 * 2, 128)     # 56x56 -> 112x112
+        self.decoder0 = DecoderBlock(128, 64)         # 112x112 -> 224x224
+
+        self.upsample = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
+        self.final_conv = nn.Conv2d(64, num_classes, kernel_size=1)
+
+        if self.needs_sampling:
+            self.input_upsampling = nn.Upsample(size=model_input_size, mode="bilinear", align_corners=True)
+            self.output_downsampling = nn.Upsample(size=data_tile_size, mode="bilinear", align_corners=True)
+
+        self.register_buffer("mean", torch.tensor(self.PRITHVI_MEAN).view(1, 6, 1, 1, 1))
+        self.register_buffer("std", torch.tensor(self.PRITHVI_STD).view(1, 6, 1, 1, 1))
 
     def _select_6_bands(self, x: torch.Tensor) -> torch.Tensor:
+        """Seleziona [B02, B03, B04, B8A, B11, B12] da tensori a 6, 10 o 12 bande."""
         c = x.shape[1]
         if c == 6:
             return x
@@ -567,75 +620,64 @@ class PrithviSegmentationModel(nn.Module):
             return x[:, [0, 1, 2, 7, 8, 9]]
         elif c == 12:
             return x[:, [1, 2, 3, 8, 10, 11]]
-        else:
-            raise ValueError(f"Numero di bande non supportato per Prithvi: {c}")
+        raise ValueError(f"Numero di bande non supportato per Prithvi: {c}")
 
-    def _format_temporal_tensor(self, x, additional_x=None) -> torch.Tensor:
-        if additional_x is not None:
-            frames = [self._select_6_bands(x)]
-            if isinstance(additional_x, (list, tuple)):
-                frames.extend(self._select_6_bands(t) for t in additional_x)
-            elif additional_x.ndim == 5:
-                if additional_x.shape[1] in (6, 10, 12):
-                    for t_idx in range(additional_x.shape[2]):
-                        frames.append(self._select_6_bands(additional_x[:, :, t_idx]))
-                else:
-                    for t_idx in range(additional_x.shape[1]):
-                        frames.append(self._select_6_bands(additional_x[:, t_idx]))
-            elif additional_x.ndim == 4:
-                b, tc, h, w = additional_x.shape
-                n_add = self.num_frames - 1
-                c_per_frame = tc // n_add
-                reshaped = additional_x.view(b, n_add, c_per_frame, h, w)
-                for t_idx in range(n_add):
-                    frames.append(self._select_6_bands(reshaped[:, t_idx]))
-            return torch.stack(frames, dim=2)
+    def _prepare_input(self, reference_image: torch.Tensor, additional_images=None) -> torch.Tensor:
+        if self.needs_sampling:
+            reference_image = self.input_upsampling(reference_image)
 
-        if isinstance(x, (list, tuple)):
-            frames = [self._select_6_bands(t) for t in x]
-            return torch.stack(frames, dim=2)
-        elif x.ndim == 5:
-            if x.shape[1] == self.num_frames and x.shape[2] in (6, 10, 12):
-                x = x.permute(0, 2, 1, 3, 4)
-            return self._select_6_bands(x)
-        elif x.ndim == 4:
-            b, tc, h, w = x.shape
-            c_per_frame = tc // self.num_frames
-            x = x.view(b, self.num_frames, c_per_frame, h, w).permute(0, 2, 1, 3, 4)
-            return self._select_6_bands(x)
-        return x
+        frames = [self._select_6_bands(reference_image)]
+        if additional_images is not None:
+            # additional_images ha forma (B, T_add, C, H, W) come in MultiLoraResNetUNet
+            for j in range(additional_images.size(1)):
+                add_img = additional_images[:, j]
+                if self.needs_sampling:
+                    add_img = self.input_upsampling(add_img)
+                frames.append(self._select_6_bands(add_img))
 
-    def forward(self, x, additional_x=None):
-        x = self._format_temporal_tensor(x, additional_x)
-        if self.div_10k_input:
+        # Forma richiesta da Prithvi: (B, 6, T, H, W)
+        x = torch.stack(frames, dim=2)
+
+        # Riporta in scala 0-10000 se ULISSE ha applicato div_10k e normalizza con statistiche HLS
+        if x.max() <= 10.0:
             x = x * 10000.0
         x = (x - self.mean) / self.std
-        return self.model(x).output
+        return x
 
-    def save_pretrained(self, save_directory: str):
-        os.makedirs(save_directory, exist_ok=True)
-        config = {
-            "num_frames": self.num_frames,
-            "num_classes": self.num_classes,
-            "freeze_encoder": self.freeze_encoder,
-            "div_10k_input": self.div_10k_input,
-        }
-        with open(os.path.join(save_directory, "config.json"), "w") as f:
-            json.dump(config, f)
-        torch.save(self.state_dict(), os.path.join(save_directory, "pytorch_model.bin"))
+    def extract_features(self, x: torch.Tensor):
+        tokens = self.encoder(x)
+        selected = self.select_indices(tokens)
+        spatial_maps = self.reshape_tokens(selected)
+        return self.to_pyramidal(spatial_maps)  # [f0 (56x56), f1 (28x28), f2 (14x14), f3 (7x7)]
 
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs):
-        config_path = os.path.join(pretrained_model_name_or_path, "config.json")
-        config = {}
-        if os.path.exists(config_path):
-            with open(config_path, "r") as f:
-                config = json.load(f)
-        config.update(kwargs)
-        config["pretrained"] = False
-        model = cls(**config)
-        weights_path = os.path.join(pretrained_model_name_or_path, "pytorch_model.bin")
-        if os.path.exists(weights_path):
-            state_dict = torch.load(weights_path, map_location="cpu")
-            model.load_state_dict(state_dict)
-        return model
+    def forward(self, reference_image, additional_images=None):
+        x = self._prepare_input(reference_image, additional_images)
+        f0, f1, f2, f3 = self.extract_features(x)
+
+        d4 = self.decoder4(f3)
+        d4 = self.upsample(d4)
+        d4 = torch.cat([d4, f2], dim=1)
+
+        d3 = self.decoder3(d4)
+        d3 = self.upsample(d3)
+        d3 = torch.cat([d3, f1], dim=1)
+
+        d2 = self.decoder2(d3)
+        d2 = self.upsample(d2)
+        d2 = torch.cat([d2, f0], dim=1)
+
+        d1 = self.decoder1(d2)
+        d1 = self.upsample(d1)
+
+        d0 = self.decoder0(d1)
+        final_upsample = self.upsample(d0)
+        out = self.final_conv(final_upsample)
+
+        return self.output_downsampling(out) if self.needs_sampling else out
+
+    def replace_encoder_with_base(self, encoder_index):
+        pass
+
+
+# Risolve l'import residuo in trainer.py ed explainer.py senza doverli modificare
+TimeseriesMultiLoraResNetUNet = None
