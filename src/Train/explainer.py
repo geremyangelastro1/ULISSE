@@ -18,7 +18,7 @@ from matplotlib.table import Table
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-from src.Model.models import ResNetUNet, MultiLoraResNetUNet, TimeseriesMultiLoraResNetUNet, PrithviSegmentationModel
+from src.Model.models import ResNetUNet, MultiLoraResNetUNet, TimeseriesMultiLoraResNetUNet
 from src.Model.utils import TverskyLoss
 from src.Utils.enums import TemporalMode
 from src.Utils.functions import compute_metrics_from_conf_matrix, compute_f1, transform_batch_positions
