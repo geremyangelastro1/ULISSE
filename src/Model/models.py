@@ -678,6 +678,5 @@ class PrithviUNet(nn.Module):
     def replace_encoder_with_base(self, encoder_index):
         pass
 
-
 # Risolve l'import residuo in trainer.py ed explainer.py senza doverli modificare
 TimeseriesMultiLoraResNetUNet = None
